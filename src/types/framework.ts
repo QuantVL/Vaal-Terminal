@@ -6,7 +6,8 @@ export type NavSection =
   | 'indicators'
   | 'forecast'
   | 'engine'
-  | 'xauusd'
+  | 'assets'
+  | 'calendar'
   | 'compare'
   | 'results'
   | 'apis';
@@ -375,3 +376,80 @@ export interface AdpForecastResult {
   totalSeriesCount: number;
 }
 
+export type Mt5Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1' | 'W1';
+
+export interface Mt5AssetQuote {
+  symbol: string;
+  description: string;
+  category: 'Metals' | 'FX' | 'Indices' | 'Commodities';
+  digits: number;
+  bid: number;
+  ask: number;
+  spreadPts: number;
+  last: number;
+  tickVolume: number;
+  dailyChangePct: number;
+  depthSupported: boolean;
+  updatedAt: string;
+  source: 'MT5 Bridge Live' | 'Calibrated Preview';
+}
+
+export interface Mt5Tick {
+  timeMs: number;
+  timeIso: string;
+  bid: number;
+  ask: number;
+  last: number;
+  volume: number;
+  flags: number;
+}
+
+export interface Mt5DepthLevel {
+  type: 'BUY' | 'SELL';
+  price: number;
+  volume: number;
+}
+
+export interface Mt5BridgeStatus {
+  connected: boolean;
+  mode: 'offline_preview' | 'push_live' | 'poll_live';
+  tokenRequired: boolean;
+  lastHeartbeat: string | null;
+  lastCalendarSnapshot: string | null;
+  symbols: string[];
+  calendarEventCount: number;
+  broker: string | null;
+  accountServer: string | null;
+}
+
+export type MqlCalendarImportance = 'NONE' | 'LOW' | 'MODERATE' | 'HIGH';
+
+export interface MqlCalendarHistoryPoint {
+  valueId: string;
+  time: string;
+  actual: number | null;
+  forecast: number | null;
+  previous: number | null;
+  revisedPrevious: number | null;
+}
+
+export interface MqlCalendarEventItem {
+  eventId: string;
+  name: string;
+  countryCode: string;
+  currency: string;
+  importance: MqlCalendarImportance;
+  sector: string;
+  eventCode: string;
+  valueId: string;
+  releaseTime: string;
+  actual: number | null;
+  forecast: number | null;
+  previous: number | null;
+  revisedPrevious: number | null;
+  unit: string;
+  multiplier: string;
+  history: MqlCalendarHistoryPoint[];
+  snapshotAt: string;
+  source: 'MQL5 Calendar Live' | 'Calibrated Preview';
+}

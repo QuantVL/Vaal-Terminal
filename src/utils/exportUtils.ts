@@ -46,6 +46,7 @@ export interface PdfReportPayload {
   countries: CountryMacroRecord[];
   adpForecast?: AdpForecastResult;
   useForecastInQuant?: boolean;
+  activeSymbol?: string;
 }
 
 /**
@@ -115,8 +116,9 @@ export function exportResearchPdf(payload: PdfReportPayload) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
   doc.setTextColor(226, 232, 240);
+  const assetLabel = payload.activeSymbol || 'XAU/USD';
   doc.text(
-    sanitizePdfText('ADP Quantitative Research Framework | Macro Assessment, XAU/USD Probability & Technical Report'),
+    sanitizePdfText(`ADP Quantitative Research Framework | Macro Assessment, ${assetLabel} Probability & Technical Report`),
     margin,
     52,
     { maxWidth: contentWidth }

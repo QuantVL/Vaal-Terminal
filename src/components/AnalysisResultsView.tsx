@@ -65,6 +65,7 @@ interface AnalysisResultsViewProps {
   decision: MacroDecision;
   confluence: TechnicalConfluence;
   countries: CountryMacroRecord[];
+  activeSymbol?: string;
   lastRunTime: string | null;
   onNavigate: (section: NavSection, subTab?: string) => void;
 }
@@ -88,6 +89,7 @@ export function AnalysisResultsView({
   decision,
   confluence,
   countries,
+  activeSymbol = 'XAUUSD',
   lastRunTime,
   onNavigate,
 }: AnalysisResultsViewProps) {
@@ -119,6 +121,7 @@ export function AnalysisResultsView({
     decision,
     confluence,
     countries,
+    activeSymbol,
     adpForecast,
     useForecastInQuant,
   };
@@ -443,7 +446,7 @@ export function AnalysisResultsView({
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900 inline-flex items-center gap-1.5">
               <TrendingUp className="w-4 h-4 text-[#B45309]" />
-              6. XAU/USD Technical Confluence
+              6. {activeSymbol} Technical Confluence
             </h3>
             <span className="text-xs font-mono text-slate-600">{confluence.confluenceStatus}</span>
           </div>

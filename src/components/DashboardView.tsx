@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   BarChart3,
+  Calendar,
   CandlestickChart,
   Play,
   RefreshCw,
@@ -448,7 +449,17 @@ export function DashboardView({
                 {isId ? 'Ringkasan Data Makro Terbaru' : 'Latest Macro Data Summary'}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                {isId ? 'Data terkalibrasi / sinkronisasi API FRED, BLS, dan IMF' : 'Calibrated baseline and synced FRED, BLS, or IMF series'}
+                {(() => {
+                  const liveCount = indicators.filter((i) => i.sourceTag === 'FRED Live' || i.sourceTag === 'BLS Live' || i.sourceTag === 'IMF Live').length;
+                  if (liveCount > 0) {
+                    return isId
+                      ? `${liveCount}/${indicators.length} indikator tersinkronisasi live (FRED/BLS) · sisanya baseline / unggahan Parquet`
+                      : `${liveCount}/${indicators.length} indicators live-synced (FRED/BLS) · remaining baseline / Parquet upload`;
+                  }
+                  return isId
+                    ? 'Data terkalibrasi / sinkronisasi API FRED, BLS, dan IMF'
+                    : 'Calibrated baseline and synced FRED, BLS, or IMF series';
+                })()}
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -594,12 +605,24 @@ export function DashboardView({
 
               <button
                 type="button"
-                onClick={() => onNavigate('xauusd')}
+                onClick={() => onNavigate('assets')}
                 className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-medium text-slate-800 border border-slate-200 hover:border-[#B45309] hover:bg-amber-50/40 rounded-lg transition-colors cursor-pointer"
               >
                 <span className="flex items-center gap-2">
                   <CandlestickChart className="w-4 h-4 text-[#B45309]" />
-                  {isId ? 'Upload Data Parquet XAU/USD' : 'Upload XAU/USD Parquet Data'}
+                  {isId ? 'Pilih Asset & Market Data (MT5)' : 'Select Asset & Market Data (MT5)'}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('calendar')}
+                className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-medium text-slate-800 border border-slate-200 hover:border-[#0F2942] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-[#0F2942]" />
+                  {isId ? 'Economic Calendar & Data (MQL5)' : 'Economic Calendar & Data (MQL5)'}
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
               </button>

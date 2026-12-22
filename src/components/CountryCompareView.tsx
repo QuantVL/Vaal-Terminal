@@ -18,6 +18,7 @@ import {
 } from 'recharts';
 import { CountryMacroRecord, Language } from '../types/framework';
 import { downloadCsv } from '../utils/exportUtils';
+import { IMF_DATAMAPPER_INDICATORS, applyImfDataMapperToCountries } from '../utils/liveSync';
 
 interface CountryCompareViewProps {
   lang: Language;
@@ -135,70 +136,42 @@ export function CountryCompareView({
     setSyncError(null);
     setSyncMessage(null);
     try {
-      const [cpiRes, gdpRes] = await Promise.all([
-        fetch('/api/proxy/imf/datamapper', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            indicator: 'PCPIPCH',
-            countries: selectedIso,
-            subscriptionKey: imfSubscriptionKey,
-          }),
-        }),
-        fetch('/api/proxy/imf/datamapper', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            indicator: 'NGDP_RPCH',
-            countries: selectedIso,
-            subscriptionKey: imfSubscriptionKey,
-          }),
-        }),
-      ]);
+      const imfCodes = countries.map((c) => (c.iso3 === 'EUR' ? 'EURO' : c.iso3));
+      const dataByIndicator: Partial<
+        Record<(typeof IMF_DATAMAPPER_INDICATORS)[number], Record<string, Record<string, number>>>
+      > = {};
 
-      if (!cpiRes.ok || !gdpRes.ok) {
-        const errPayload = !cpiRes.ok ? await cpiRes.json() : await gdpRes.json();
-        throw new Error(errPayload?.error || 'IMF DataMapper API request failed.');
-      }
+      await Promise.all(
+        IMF_DATAMAPPER_INDICATORS.map(async (indicator) => {
+          const res = await fetch('/api/proxy/imf/datamapper', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              indicator,
+              countries: imfCodes,
+              subscriptionKey: imfSubscriptionKey,
+            }),
+          });
+          if (!res.ok) {
+            const errPayload = await res.json().catch(() => null);
+            throw new Error(errPayload?.error || `IMF DataMapper ${indicator} request failed.`);
+          }
+          const json = (await res.json()) as {
+            data?: { values?: Record<string, Record<string, Record<string, number>>> };
+          };
+          const values = json.data?.values?.[indicator];
+          if (values) dataByIndicator[indicator] = values;
+        })
+      );
 
-      const cpiJson = (await cpiRes.json()) as { data?: { values?: { PCPIPCH?: Record<string, Record<string, number>> } } };
-      const gdpJson = (await gdpRes.json()) as { data?: { values?: { NGDP_RPCH?: Record<string, Record<string, number>> } } };
-
-      const cpiValues = cpiJson.data?.values?.PCPIPCH ?? {};
-      const gdpValues = gdpJson.data?.values?.NGDP_RPCH ?? {};
-      let updatedCount = 0;
-
-      const updated = countries.map((c) => {
-        const cpiSeries = cpiValues[c.iso3];
-        const gdpSeries = gdpValues[c.iso3];
-        if (!cpiSeries && !gdpSeries) return c;
-        updatedCount++;
-
-        const nextHistCpi = { ...c.historicalCpi };
-        const nextHistGdp = { ...c.historicalGdp };
-        trajectoryYears.forEach((yr) => {
-          if (cpiSeries?.[yr] !== undefined) nextHistCpi[yr] = Number(cpiSeries[yr].toFixed(2));
-          if (gdpSeries?.[yr] !== undefined) nextHistGdp[yr] = Number(gdpSeries[yr].toFixed(2));
-        });
-
-        const nextHeadlineCpi = nextHistCpi['2026'] ?? c.headlineCpi;
-        return {
-          ...c,
-          headlineCpi: nextHeadlineCpi,
-          realRate: Number((c.policyRate - nextHeadlineCpi).toFixed(2)),
-          gdpGrowth: nextHistGdp['2026'] ?? c.gdpGrowth,
-          historicalCpi: nextHistCpi,
-          historicalGdp: nextHistGdp,
-          source: 'IMF Live' as const,
-        };
-      });
+      const { updated, updatedCount } = applyImfDataMapperToCountries(countries, dataByIndicator);
 
       if (updatedCount > 0) {
         onUpdateCountries(updated);
         setSyncMessage(
           isId
-            ? `Berhasil menyinkronkan data IMF DataMapper untuk ${updatedCount} negara.`
-            : `Synced live IMF DataMapper series for ${updatedCount} economies.`
+            ? `Berhasil menyinkronkan data publik IMF DataMapper (CPI, GDP, Pengangguran, Utang/GDP) untuk ${updatedCount} negara.`
+            : `Synced live IMF DataMapper series (CPI, GDP, Unemployment, Debt/GDP) for ${updatedCount} economies.`
         );
       } else {
         setSyncMessage(
@@ -347,21 +320,28 @@ export function CountryCompareView({
             </p>
           </div>
           <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <ScatterChart margin={{ top: 10, right: 16, left: -10, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                <XAxis type="number" dataKey="cpi" name="CPI" unit="%" domain={[0, 3.5]} tick={{ fontSize: 11, fill: '#64748B' }} />
-                <YAxis type="number" dataKey="rate" name="Policy Rate" unit="%" domain={[0, 6.5]} tick={{ fontSize: 11, fill: '#64748B' }} />
-                <ZAxis type="number" dataKey="gdp" range={[80, 340]} />
-                <ReferenceLine segment={[{ x: 0, y: 0 }, { x: 3.5, y: 3.5 }]} stroke="#B45309" strokeDasharray="4 4" />
-                <Tooltip
-                  cursor={{ strokeDasharray: '3 3' }}
-                  formatter={(v: unknown, name: unknown) => [`${v}%`, String(name)]}
-                  labelFormatter={(_, payload) => payload?.[0]?.payload?.name ?? ''}
-                />
-                <Scatter data={scatterData} fill="#0F2942" isAnimationActive={false} />
-              </ScatterChart>
-            </ResponsiveContainer>
+            {(() => {
+              const maxCpi = Math.max(3.5, Math.ceil((Math.max(...scatterData.map((d) => d.cpi), 3.0) + 0.4) * 2) / 2);
+              const maxRate = Math.max(6.5, Math.ceil((Math.max(...scatterData.map((d) => d.rate), 5.5) + 0.5) * 2) / 2);
+              const diagMax = Math.min(maxCpi, maxRate);
+              return (
+                <ResponsiveContainer width="100%" height="100%">
+                  <ScatterChart margin={{ top: 10, right: 20, left: -10, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                    <XAxis type="number" dataKey="cpi" name="CPI" unit="%" domain={[0, maxCpi]} tick={{ fontSize: 11, fill: '#64748B' }} />
+                    <YAxis type="number" dataKey="rate" name="Policy Rate" unit="%" domain={[0, maxRate]} tick={{ fontSize: 11, fill: '#64748B' }} />
+                    <ZAxis type="number" dataKey="gdp" range={[80, 340]} />
+                    <ReferenceLine segment={[{ x: 0, y: 0 }, { x: diagMax, y: diagMax }]} stroke="#B45309" strokeDasharray="4 4" />
+                    <Tooltip
+                      cursor={{ strokeDasharray: '3 3' }}
+                      formatter={(v: unknown, name: unknown) => [`${v}%`, String(name)]}
+                      labelFormatter={(_, payload) => payload?.[0]?.payload?.name ?? ''}
+                    />
+                    <Scatter data={scatterData} fill="#0F2942" isAnimationActive={false} />
+                  </ScatterChart>
+                </ResponsiveContainer>
+              );
+            })()}
           </div>
         </section>
       </div>

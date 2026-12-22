@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  Calendar,
   CandlestickChart,
   ClipboardCheck,
   Compass,
@@ -28,6 +29,12 @@ import {
   MacroContextState,
   ModelFamily,
   MonteCarloConfig,
+  MqlCalendarEventItem,
+  Mt5AssetQuote,
+  Mt5BridgeStatus,
+  Mt5DepthLevel,
+  Mt5Tick,
+  Mt5Timeframe,
   NavSection,
   OhlcvCandle,
 } from './types/framework';
@@ -45,6 +52,14 @@ import {
   DEFAULT_ADP_FORECAST_CONFIG,
   buildInitialAdpDatasets,
 } from './data/adpForecastSeed';
+import {
+  buildPreviewAssets,
+  buildPreviewCalendarEvents,
+  generatePreviewCandles,
+  generatePreviewDepth,
+  generatePreviewTicks,
+} from './data/mt5Seed';
+import { mergeTickStream } from './utils/mt5Bridge';
 import { runAdpForecastPipeline } from './utils/adpForecastEngine';
 import {
   computeLaborComposite,
@@ -61,13 +76,20 @@ import {
 } from './utils/quantEngine';
 import { analyzeTechnicalConfluence } from './utils/technicals';
 import { downloadCsv, exportResearchPdf } from './utils/exportUtils';
+import {
+  FullLiveSyncSummary,
+  round2,
+  syncAllLiveData,
+  transformObservationsForIndicator,
+} from './utils/liveSync';
 import { UI_COPY } from './utils/i18n';
 import { DashboardView } from './components/DashboardView';
 import { MacroSetupView } from './components/MacroSetupView';
 import { IndicatorsView } from './components/IndicatorsView';
 import { AdpForecastView } from './components/AdpForecastView';
 import { QuantEngineView } from './components/QuantEngineView';
-import { XauusdTechnicalView } from './components/XauusdTechnicalView';
+import { AssetsView } from './components/AssetsView';
+import { EconomicCalendarView } from './components/EconomicCalendarView';
 import { CountryCompareView } from './components/CountryCompareView';
 import { AnalysisResultsView } from './components/AnalysisResultsView';
 import { ApiSourcesView } from './components/ApiSourcesView';
@@ -78,7 +100,8 @@ const NAV_ITEMS: Array<{ id: NavSection; icon: typeof LayoutDashboard }> = [
   { id: 'indicators', icon: Activity },
   { id: 'forecast', icon: TrendingUp },
   { id: 'engine', icon: BarChart3 },
-  { id: 'xauusd', icon: CandlestickChart },
+  { id: 'assets', icon: CandlestickChart },
+  { id: 'calendar', icon: Calendar },
   { id: 'compare', icon: Globe2 },
   { id: 'results', icon: ClipboardCheck },
   { id: 'apis', icon: Database },
@@ -98,11 +121,27 @@ const PIPELINE_STEPS = [
   '11/11 Validation, Backtest & XAU/USD Decision',
 ];
 
+const LOCAL_BRIDGE_URL_KEY = 'vaal_mt5_local_bridge_url';
+const LOCAL_BRIDGE_ENABLED_KEY = 'vaal_mt5_local_bridge_enabled';
+const DEFAULT_LOCAL_BRIDGE_URL = 'http://127.0.0.1:8765';
+
+function normalizeBridgeUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [lang, setLang] = useState<Language>('id');
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
   const [engineTab, setEngineTab] = useState<'model' | 'montecarlo' | 'scenarios'>('model');
-  const [apiTab, setApiTab] = useState<'fred' | 'bls' | 'imf' | 'blueprint'>('fred');
+  const [apiTab, setApiTab] = useState<'fred' | 'bls' | 'imf' | 'mt5' | 'calendar' | 'blueprint'>('fred');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [macroContext, setMacroContext] = useState<MacroContextState>(INITIAL_MACRO_CONTEXT);
@@ -125,12 +164,51 @@ export default function App() {
   const [adpDatasets, setAdpDatasets] = useState<Record<string, AdpSeriesDataset>>(() => buildInitialAdpDatasets());
   const [adpModelConfig, setAdpModelConfig] = useState<AdpForecastModelConfig>(DEFAULT_ADP_FORECAST_CONFIG);
   const [candles, setCandles] = useState<OhlcvCandle[]>(() => generateSampleXauusdCandles(260));
-  const [datasetLabel, setDatasetLabel] = useState('Calibrated XAU/USD Daily Sample (260 bars)');
+  const [assets, setAssets] = useState<Mt5AssetQuote[]>(() => buildPreviewAssets());
+  const [activeSymbol, setActiveSymbol] = useState<string>('XAUUSD');
+  const [activeTimeframe, setActiveTimeframe] = useState<Mt5Timeframe>('D1');
+  const [ticks, setTicks] = useState<Mt5Tick[]>(() => {
+    const initial = buildPreviewAssets()[0];
+    return generatePreviewTicks(initial, 80);
+  });
+  const [depth, setDepth] = useState<Mt5DepthLevel[]>(() => {
+    const initial = buildPreviewAssets()[0];
+    return generatePreviewDepth(initial);
+  });
+  const [depthSupported, setDepthSupported] = useState<boolean>(true);
+  const [marketSource, setMarketSource] = useState<'MT5 Bridge Live' | 'Calibrated Preview'>('Calibrated Preview');
+  const [mt5Status, setMt5Status] = useState<Mt5BridgeStatus | null>(null);
+  const [localBridgeUrl, setLocalBridgeUrl] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem(LOCAL_BRIDGE_URL_KEY);
+      return saved ? (normalizeBridgeUrl(saved) ?? DEFAULT_LOCAL_BRIDGE_URL) : DEFAULT_LOCAL_BRIDGE_URL;
+    } catch {
+      return DEFAULT_LOCAL_BRIDGE_URL;
+    }
+  });
+  const [localBridgeEnabled, setLocalBridgeEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(LOCAL_BRIDGE_ENABLED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [localBridgeError, setLocalBridgeError] = useState<string | null>(null);
+  const [pollingIntervalMs, setPollingIntervalMs] = useState<number>(2000);
+  const [lastPollAt, setLastPollAt] = useState<string | null>(null);
+  const [customCandlesBySymbol, setCustomCandlesBySymbol] = useState<Record<string, { candles: OhlcvCandle[]; label: string }>>({});
+
+  const [calendarEvents, setCalendarEvents] = useState<MqlCalendarEventItem[]>(() => buildPreviewCalendarEvents());
+  const [calendarSource, setCalendarSource] = useState<'MQL5 Calendar Live' | 'Calibrated Preview'>('Calibrated Preview');
+  const [calendarSnapshotAt, setCalendarSnapshotAt] = useState<string | null>(() => new Date().toISOString());
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisStepLabel, setAnalysisStepLabel] = useState('');
   const [lastRunTime, setLastRunTime] = useState<string | null>(null);
+  const [isSyncingLive, setIsSyncingLive] = useState(false);
+  const [liveSyncSummary, setLiveSyncSummary] = useState<FullLiveSyncSummary | null>(null);
+  const didAutoSyncRef = useRef(false);
 
   const copy = UI_COPY[lang];
 
@@ -203,10 +281,197 @@ export default function App() {
     [probabilities, monteCarlo, lci, macroContext]
   );
 
+  const activeCandles = customCandlesBySymbol[activeSymbol]?.candles ?? candles;
+
   const confluence = useMemo(
-    () => analyzeTechnicalConfluence(candles, decision),
-    [candles, decision]
+    () => analyzeTechnicalConfluence(activeCandles, decision),
+    [activeCandles, decision]
   );
+
+  const loadPreviewForSelection = useCallback((symbol: string, tf: Mt5Timeframe, pool: Mt5AssetQuote[]) => {
+    const found = pool.find((a) => a.symbol === symbol) ?? pool[0];
+    if (!found) return;
+    setCandles(generatePreviewCandles(found, tf, 200));
+    setTicks(generatePreviewTicks(found, 80));
+    setDepth(generatePreviewDepth(found));
+    setDepthSupported(found.depthSupported);
+    setMarketSource('Calibrated Preview');
+    setLastPollAt(new Date().toISOString());
+  }, []);
+
+  const fetchMt5Market = useCallback(
+    async (
+      symbol: string,
+      tf: Mt5Timeframe,
+      mergeTicks = false,
+      override?: { enabled: boolean; baseUrl: string }
+    ): Promise<boolean> => {
+      const useLocal = override ? override.enabled : localBridgeEnabled;
+      const base = useLocal
+        ? normalizeBridgeUrl(override ? override.baseUrl : localBridgeUrl) ?? DEFAULT_LOCAL_BRIDGE_URL
+        : '/api/mt5';
+
+      try {
+        const [statusRes, assetsRes, marketRes] = await Promise.all([
+          fetch(`${base}/status`),
+          fetch(`${base}/assets`),
+          fetch(`${base}/market?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tf)}`),
+        ]);
+
+        let statusOk = false;
+        if (statusRes.ok) {
+          const st = (await statusRes.json()) as Mt5BridgeStatus;
+          setMt5Status(st);
+          statusOk = Boolean(st.connected);
+          if (useLocal) setLocalBridgeError(null);
+        }
+
+        let liveQuotes: Mt5AssetQuote[] = [];
+        if (assetsRes.ok) {
+          const aj = await assetsRes.json();
+          const list = Array.isArray(aj.quotes)
+            ? aj.quotes
+            : Array.isArray(aj.assets)
+              ? aj.assets
+              : [];
+          if (list.length > 0) {
+            liveQuotes = list as Mt5AssetQuote[];
+            setAssets(liveQuotes);
+          }
+        }
+
+        if (marketRes.ok) {
+          const mj = await marketRes.json();
+          if (mj.source === 'MT5 Bridge Live' && mj.quote) {
+            setMarketSource('MT5 Bridge Live');
+            setDepthSupported(Boolean(mj.quote.depthSupported));
+            if (Array.isArray(mj.depth)) setDepth(mj.depth as Mt5DepthLevel[]);
+            if (Array.isArray(mj.candles) && mj.candles.length > 0) setCandles(mj.candles as OhlcvCandle[]);
+            if (Array.isArray(mj.ticks)) {
+              const incoming = mj.ticks as Mt5Tick[];
+              setTicks((prev) => (mergeTicks ? mergeTickStream(prev, incoming, 300) : incoming));
+            }
+            if (useLocal) setLocalBridgeError(null);
+            setLastPollAt(new Date().toISOString());
+            return true;
+          }
+        }
+
+        if (useLocal && !statusRes.ok) {
+          setLocalBridgeError(
+            lang === 'id'
+              ? `Bridge lokal merespons HTTP ${statusRes.status}. Pastikan vaal_mt5_bridge.py versi terbaru sedang berjalan.`
+              : `Local bridge responded HTTP ${statusRes.status}. Make sure the latest vaal_mt5_bridge.py is running.`
+          );
+        }
+
+        // Fall back honestly to Calibrated Preview if MT5 bridge hasn't supplied this symbol yet
+        if (!mergeTicks) {
+          loadPreviewForSelection(symbol, tf, liveQuotes.length > 0 ? liveQuotes : buildPreviewAssets());
+        } else {
+          setLastPollAt(new Date().toISOString());
+        }
+        return statusOk;
+      } catch {
+        if (useLocal) {
+          setMt5Status(null);
+          setLocalBridgeError(
+            lang === 'id'
+              ? `Tidak bisa terhubung ke ${base}. Pastikan "python vaal_mt5_bridge.py" aktif di PC Anda dan izinkan akses jaringan lokal di browser (Chrome).`
+              : `Cannot reach ${base}. Make sure "python vaal_mt5_bridge.py" is running on your PC and allow local network access in your browser.`
+          );
+        }
+        if (!mergeTicks) {
+          loadPreviewForSelection(symbol, tf, buildPreviewAssets());
+        }
+        return false;
+      }
+    },
+    [lang, loadPreviewForSelection, localBridgeEnabled, localBridgeUrl]
+  );
+
+  const fetchMqlCalendar = useCallback(
+    async (override?: { enabled: boolean; baseUrl: string }) => {
+      const useLocal = override ? override.enabled : localBridgeEnabled;
+      const base = useLocal
+        ? normalizeBridgeUrl(override ? override.baseUrl : localBridgeUrl) ?? DEFAULT_LOCAL_BRIDGE_URL
+        : '/api/mt5';
+      try {
+        const res = await fetch(`${base}/calendar`);
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json.source === 'MQL5 Calendar Live' && Array.isArray(json.events) && json.events.length > 0) {
+          setCalendarEvents(json.events as MqlCalendarEventItem[]);
+          setCalendarSource('MQL5 Calendar Live');
+          setCalendarSnapshotAt(json.snapshotAt || new Date().toISOString());
+        } else {
+          setCalendarSource('Calibrated Preview');
+          setCalendarSnapshotAt(new Date().toISOString());
+        }
+      } catch {
+        // Keep preview calendar events
+      }
+    },
+    [localBridgeEnabled, localBridgeUrl]
+  );
+
+  const handleConnectLocalBridge = useCallback(
+    async (rawUrl: string): Promise<boolean> => {
+      const normalized = normalizeBridgeUrl(rawUrl);
+      if (!normalized) {
+        setLocalBridgeError(
+          lang === 'id'
+            ? 'URL bridge tidak valid. Gunakan format seperti http://127.0.0.1:8765'
+            : 'Invalid bridge URL. Use format like http://127.0.0.1:8765'
+        );
+        return false;
+      }
+      setLocalBridgeUrl(normalized);
+      setLocalBridgeEnabled(true);
+      setLocalBridgeError(null);
+      try {
+        window.localStorage.setItem(LOCAL_BRIDGE_URL_KEY, normalized);
+        window.localStorage.setItem(LOCAL_BRIDGE_ENABLED_KEY, 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      const [ok] = await Promise.all([
+        fetchMt5Market(activeSymbol, activeTimeframe, false, { enabled: true, baseUrl: normalized }),
+        fetchMqlCalendar({ enabled: true, baseUrl: normalized }),
+      ]);
+      return ok;
+    },
+    [activeSymbol, activeTimeframe, fetchMt5Market, fetchMqlCalendar, lang]
+  );
+
+  const handleDisconnectLocalBridge = useCallback(() => {
+    setLocalBridgeEnabled(false);
+    setLocalBridgeError(null);
+    try {
+      window.localStorage.setItem(LOCAL_BRIDGE_ENABLED_KEY, 'false');
+    } catch {
+      // Ignore storage errors
+    }
+    void fetchMt5Market(activeSymbol, activeTimeframe, false, { enabled: false, baseUrl: '' });
+    void fetchMqlCalendar({ enabled: false, baseUrl: '' });
+  }, [activeSymbol, activeTimeframe, fetchMt5Market, fetchMqlCalendar]);
+
+  useEffect(() => {
+    void fetchMt5Market(activeSymbol, activeTimeframe, false);
+  }, [activeSymbol, activeTimeframe, fetchMt5Market]);
+
+  useEffect(() => {
+    void fetchMqlCalendar();
+  }, [fetchMqlCalendar]);
+
+  useEffect(() => {
+    if (pollingIntervalMs <= 0) return;
+    if (activeNav !== 'assets') return;
+    const id = window.setInterval(() => {
+      void fetchMt5Market(activeSymbol, activeTimeframe, true);
+    }, pollingIntervalMs);
+    return () => window.clearInterval(id);
+  }, [pollingIntervalMs, activeNav, activeSymbol, activeTimeframe, fetchMt5Market]);
 
   const handleNavigate = useCallback((section: NavSection, subTab?: string) => {
     setActiveNav(section);
@@ -214,16 +479,116 @@ export default function App() {
     if (section === 'engine' && (subTab === 'model' || subTab === 'montecarlo' || subTab === 'scenarios')) {
       setEngineTab(subTab);
     }
-    if (section === 'apis' && (subTab === 'fred' || subTab === 'bls' || subTab === 'imf' || subTab === 'blueprint')) {
+    if (
+      section === 'apis' &&
+      (subTab === 'fred' ||
+        subTab === 'bls' ||
+        subTab === 'imf' ||
+        subTab === 'mt5' ||
+        subTab === 'calendar' ||
+        subTab === 'blueprint')
+    ) {
       setApiTab(subTab);
     }
   }, []);
+
+  const handleSyncAllLiveData = useCallback(async (): Promise<FullLiveSyncSummary> => {
+    setIsSyncingLive(true);
+    try {
+      const result = await syncAllLiveData({
+        indicators,
+        countries,
+        apiConfig,
+        adpSeriesConfigs: ADP_SERIES_CONFIG,
+      });
+
+      if (result.indicatorUpdates.length > 0) {
+        const updateMap = new Map<string, { observations: Array<{ date: string; value: number }>; sourceTag: 'FRED Live' | 'BLS Live' }>();
+        for (const u of result.indicatorUpdates) {
+          updateMap.set(u.indicatorId, { observations: u.observations, sourceTag: u.sourceTag });
+        }
+
+        setIndicators((prev) =>
+          prev.map((ind) => {
+            const u = updateMap.get(ind.id);
+            if (!u || u.observations.length === 0) return ind;
+            const latest = u.observations[u.observations.length - 1];
+            const previous = u.observations[u.observations.length - 2] ?? latest;
+            return {
+              ...ind,
+              latestValue: latest.value,
+              previousValue: previous.value,
+              lastUpdated: latest.date,
+              sourceTag: u.sourceTag,
+              history: u.observations.slice(-36).map((o) => ({ date: o.date, value: o.value })),
+            };
+          })
+        );
+
+        const corePceUpd = updateMap.get('core_pce')?.observations;
+        const unempUpd = updateMap.get('unemployment_rate')?.observations;
+        const adpWeeklyUpd = updateMap.get('adp_weekly')?.observations;
+        const adp4wmaUpd = updateMap.get('adp_4wma')?.observations;
+
+        setMacroContext((prev) => ({
+          ...prev,
+          ...(result.fedBounds?.lower !== undefined ? { fedFundsLower: result.fedBounds.lower } : {}),
+          ...(result.fedBounds?.upper !== undefined ? { fedFundsUpper: result.fedBounds.upper } : {}),
+          ...(corePceUpd?.length ? { corePceCurrent: corePceUpd[corePceUpd.length - 1].value } : {}),
+          ...(unempUpd?.length ? { unemploymentCurrent: unempUpd[unempUpd.length - 1].value } : {}),
+        }));
+
+        if (adpWeeklyUpd?.length || adp4wmaUpd?.length) {
+          setAdpEvent((prev) => ({
+            ...prev,
+            ...(adpWeeklyUpd?.length
+              ? {
+                  actualChange: Math.round(adpWeeklyUpd[adpWeeklyUpd.length - 1].value),
+                  releaseDate: adpWeeklyUpd[adpWeeklyUpd.length - 1].date,
+                }
+              : {}),
+            ...(adp4wmaUpd?.length
+              ? { fourWeekMA: Math.round(adp4wmaUpd[adp4wmaUpd.length - 1].value) }
+              : {}),
+          }));
+        }
+      } else if (result.fedBounds) {
+        setMacroContext((prev) => ({
+          ...prev,
+          ...(result.fedBounds?.lower !== undefined ? { fedFundsLower: result.fedBounds.lower } : {}),
+          ...(result.fedBounds?.upper !== undefined ? { fedFundsUpper: result.fedBounds.upper } : {}),
+        }));
+      }
+
+      if (Object.keys(result.adpDatasetUpdates).length > 0) {
+        setAdpDatasets((prev) => ({ ...prev, ...result.adpDatasetUpdates }));
+      }
+
+      if (result.summary.imfCountriesSynced > 0) {
+        setCountries(result.countryUpdates);
+      }
+
+      setLiveSyncSummary(result.summary);
+      return result.summary;
+    } finally {
+      setIsSyncingLive(false);
+    }
+  }, [apiConfig, countries, indicators]);
+
+  // Automatically sync live public/env-configured API data once on initial load
+  useEffect(() => {
+    if (didAutoSyncRef.current) return;
+    didAutoSyncRef.current = true;
+    void handleSyncAllLiveData();
+  }, [handleSyncAllLiveData]);
 
   const handleStartAnalysis = useCallback(() => {
     if (isAnalyzing) return;
     setIsAnalyzing(true);
     setAnalysisProgress(0);
-    setAnalysisStepLabel(PIPELINE_STEPS[0]);
+    setAnalysisStepLabel('Syncing live FRED, BLS & IMF data...');
+
+    void handleSyncAllLiveData();
 
     let step = 0;
     const timer = window.setInterval(() => {
@@ -247,7 +612,7 @@ export default function App() {
         setAnalysisProgress(Math.round(((step + 1) / PIPELINE_STEPS.length) * 100));
       }
     }, 110);
-  }, [isAnalyzing]);
+  }, [handleSyncAllLiveData, isAnalyzing]);
 
   const handleUpdateIndicatorValue = useCallback((id: string, newValue: number) => {
     setIndicators((prev) =>
@@ -287,21 +652,39 @@ export default function App() {
       observations: Array<{ date: string; value: number }>,
       sourceTag: 'FRED Live' | 'BLS Live' | 'IMF Live'
     ) => {
+      if (observations.length === 0) return;
+      const converted =
+        sourceTag === 'FRED Live'
+          ? transformObservationsForIndicator(indicatorId, 'FRED', observations)
+          : sourceTag === 'BLS Live'
+            ? transformObservationsForIndicator(indicatorId, 'BLS', observations)
+            : observations;
+      if (converted.length === 0) return;
+
+      const latest = converted[converted.length - 1];
+      const previous = converted[converted.length - 2] ?? latest;
       setIndicators((prev) =>
         prev.map((ind) => {
-          if (ind.id !== indicatorId || observations.length === 0) return ind;
-          const latest = observations[observations.length - 1];
-          const previous = observations[observations.length - 2] ?? latest;
+          if (ind.id !== indicatorId) return ind;
           return {
             ...ind,
             latestValue: Number(latest.value.toFixed(2)),
             previousValue: Number(previous.value.toFixed(2)),
             lastUpdated: latest.date,
             sourceTag,
-            history: observations.slice(-36).map((o) => ({ date: o.date, value: Number(o.value.toFixed(2)) })),
+            history: converted.slice(-36).map((o) => ({ date: o.date, value: Number(o.value.toFixed(2)) })),
           };
         })
       );
+      if (indicatorId === 'core_pce') {
+        setMacroContext((prev) => ({ ...prev, corePceCurrent: latest.value }));
+      }
+      if (indicatorId === 'unemployment_rate') {
+        setMacroContext((prev) => ({ ...prev, unemploymentCurrent: latest.value }));
+      }
+      if (indicatorId === 'adp_weekly') {
+        setAdpEvent((prev) => ({ ...prev, actualChange: Math.round(latest.value), releaseDate: latest.date }));
+      }
     },
     []
   );
@@ -337,11 +720,13 @@ export default function App() {
   const handleSyncSingleAdpSeries = useCallback(
     async (seriesId: string): Promise<{ ok: boolean; message: string }> => {
       try {
+        // NPPTTL was discontinued on FRED after 2022-05 -> use live ADPMNUSNERSA scaled to K
+        const upstreamId = seriesId.toUpperCase() === 'NPPTTL' ? 'ADPMNUSNERSA' : seriesId;
         const res = await fetch('/api/proxy/fred', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            seriesId,
+            seriesId: upstreamId,
             observationStart: '2020-01-01',
             limit: 1000,
             apiKey: apiConfig.fredApiKey,
@@ -349,10 +734,14 @@ export default function App() {
         });
         const json = await res.json();
         if (!res.ok) return { ok: false, message: json?.error || `Failed to sync ${seriesId}.` };
-        const obs = Array.isArray(json.observations) ? json.observations : [];
-        if (obs.length === 0) return { ok: false, message: `${seriesId}: 0 observations returned.` };
+        const rawObs: Array<{ date: string; value: number }> = Array.isArray(json.observations) ? json.observations : [];
+        if (rawObs.length === 0) return { ok: false, message: `${seriesId}: 0 observations returned.` };
+        const obs =
+          upstreamId === 'ADPMNUSNERSA'
+            ? rawObs.map((o) => ({ date: o.date, value: round2(o.value / 1000) }))
+            : rawObs;
         handleSyncAdpForecastSeries(seriesId, obs, 'FRED Live');
-        return { ok: true, message: `${seriesId}: ${obs.length} observations synced from FRED.` };
+        return { ok: true, message: `${seriesId}: ${obs.length} observations synced from FRED (${upstreamId}).` };
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : `Unable to fetch ${seriesId}.` };
       }
@@ -408,8 +797,9 @@ export default function App() {
       countries,
       adpForecast,
       useForecastInQuant: adpModelConfig.useForecastInQuant,
+      activeSymbol,
     });
-  }, [macroContext, effectiveAdpEvent, lci, indicators, probabilities, monteCarlo, scenarios, validation, decision, confluence, countries, adpForecast, adpModelConfig.useForecastInQuant]);
+  }, [macroContext, effectiveAdpEvent, lci, indicators, probabilities, monteCarlo, scenarios, validation, decision, confluence, countries, adpForecast, adpModelConfig.useForecastInQuant, activeSymbol]);
 
   return (
     <div className="min-h-screen flex bg-[#F6F7F9] text-slate-900">
@@ -663,21 +1053,51 @@ export default function App() {
             />
           )}
 
-          {activeNav === 'xauusd' && (
-            <XauusdTechnicalView
+          {activeNav === 'assets' && (
+            <AssetsView
               lang={lang}
-              candles={candles}
-              datasetLabel={datasetLabel}
+              assets={assets}
+              activeSymbol={activeSymbol}
+              activeTimeframe={activeTimeframe}
+              candles={activeCandles}
+              ticks={ticks}
+              depth={depth}
+              depthSupported={depthSupported}
+              marketSource={marketSource}
+              pollingIntervalMs={pollingIntervalMs}
+              lastPollAt={lastPollAt}
+              customDatasetLabel={customCandlesBySymbol[activeSymbol]?.label ?? null}
               macroDecision={decision}
               confluence={confluence}
-              onDatasetLoaded={(nextCandles, label) => {
-                setCandles(nextCandles);
-                setDatasetLabel(label);
+              onSelectSymbol={(symbol) => setActiveSymbol(symbol)}
+              onSelectTimeframe={(tf) => setActiveTimeframe(tf)}
+              onChangePollingMs={(ms) => setPollingIntervalMs(ms)}
+              onRefreshMarket={() => void fetchMt5Market(activeSymbol, activeTimeframe, false)}
+              onOpenApiSetup={() => handleNavigate('apis', 'mt5')}
+              onUploadCustomCandles={(nextCandles, label) => {
+                setCustomCandlesBySymbol((prev) => ({
+                  ...prev,
+                  [activeSymbol]: { candles: nextCandles, label },
+                }));
               }}
-              onResetSample={() => {
-                setCandles(generateSampleXauusdCandles(260));
-                setDatasetLabel('Calibrated XAU/USD Daily Sample (260 bars)');
+              onClearCustomCandles={() => {
+                setCustomCandlesBySymbol((prev) => {
+                  const next = { ...prev };
+                  delete next[activeSymbol];
+                  return next;
+                });
               }}
+            />
+          )}
+
+          {activeNav === 'calendar' && (
+            <EconomicCalendarView
+              lang={lang}
+              events={calendarEvents}
+              calendarSource={calendarSource}
+              snapshotAt={calendarSnapshotAt}
+              onRefreshCalendar={() => void fetchMqlCalendar()}
+              onOpenApiSetup={() => handleNavigate('apis', 'calendar')}
             />
           )}
 
@@ -710,6 +1130,7 @@ export default function App() {
               decision={decision}
               confluence={confluence}
               countries={countries}
+              activeSymbol={activeSymbol}
               lastRunTime={lastRunTime}
               onNavigate={handleNavigate}
             />
@@ -721,10 +1142,21 @@ export default function App() {
               initialTab={apiTab}
               apiConfig={apiConfig}
               indicators={indicators}
+              countries={countries}
+              mt5Status={mt5Status}
+              localBridgeUrl={localBridgeUrl}
+              localBridgeEnabled={localBridgeEnabled}
+              localBridgeError={localBridgeError}
+              onConnectLocalBridge={handleConnectLocalBridge}
+              onDisconnectLocalBridge={handleDisconnectLocalBridge}
               onChangeApiConfig={(patch) => setApiConfig((prev) => ({ ...prev, ...patch }))}
               onSyncIndicatorSeries={handleSyncIndicatorSeries}
               onSyncAdpForecastSeries={(seriesId, obs) => handleSyncAdpForecastSeries(seriesId, obs, 'FRED Live')}
               onSyncAllAdpSeries={handleSyncAllAdpSeries}
+              onSyncAllLiveData={handleSyncAllLiveData}
+              onUpdateCountries={setCountries}
+              isSyncingLive={isSyncingLive}
+              liveSyncSummary={liveSyncSummary}
               adpLiveCount={adpForecast.liveSeriesCount}
             />
           )}
